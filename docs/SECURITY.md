@@ -171,8 +171,9 @@ proof_server = HMAC-SHA256(key, "tandem-v2 server" ‖ 0x00 ‖ fp ‖ nc ‖ ns
   desktop or receive touches.
 - Proofs are compared in constant time (`hmac.compare_digest`,
   `MessageDigest.isEqual`).
-- The key is re-read from its file on **every** handshake, so *forget all* takes
-  effect immediately (section 4.6).
+- Each handshake snapshots the key and its generation. Admission rechecks it
+  under the same lock as revocation; an old handshake cannot register after a
+  reset (section 4.6).
 
 ### 4.4 Nothing is sent before authentication
 
@@ -230,9 +231,20 @@ reason, for example
 ### 4.6 Revoking phones: *forget all*
 
 **Configure → Paired phones → Enter** in the TUI creates a new key. The running
-daemon notices within half a second (`Gatekeeper.key_changed()`), and
-**disconnects every phone**. Phones that try to reconnect fail the proof, and are
-told to scan the new QR code. The certificate stays the same, because it identifies
+daemon watches the key directory with inotify and also reconciles every half
+second (`Gatekeeper.revoke_changed()`), then **disconnects every phone**. The reset and admission also use a shared file
+lock: a handshake authenticated with the old key cannot be admitted after the
+reset, even if it was in progress when the key changed. Protected sends and
+input dispatch are serialized with generation invalidation, and queued touch
+injection checks the generation again. GNOME additionally fences queued D-Bus
+work by a surface epoch and quarantines touch when contacts, locally pending
+releases or replies may be outstanding. Stale callbacks cannot resume input. Operations already submitted
+to Mutter can still complete later; quarantine is not remote cancellation.
+Stop and restart Tandem to terminate its linked RemoteDesktop session before
+resuming touch. Inotify is advisory, so existing
+sessions can remain active until an event or the next periodic check, especially
+for out-of-band writes that ignore the lock. Phones that try to reconnect
+fail the proof, and are told to scan the new QR code. The certificate stays the same, because it identifies
 the computer, not the pairing.
 
 To replace the certificate as well, for example after the config directory was

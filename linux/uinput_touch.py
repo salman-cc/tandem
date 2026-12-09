@@ -27,8 +27,10 @@ the udev rule the installer adds (KERNEL=="uinput", TAG+="uaccess").
 """
 
 import fcntl
+import functools
 import os
 import struct
+import threading
 import time
 
 # --- kernel constants (linux/input-event-codes.h, linux/uinput.h) ---------- #
@@ -70,6 +72,14 @@ def uinput_access_problem():
     return None
 
 
+def _device_guard(method):
+    @functools.wraps(method)
+    def guarded(self, *args, **kwargs):
+        with self._device_lock:
+            return method(self, *args, **kwargs)
+    return guarded
+
+
 class VirtualTouchscreen:
     """A kernel touchscreen whose coordinates span `width` x `height` pixels.
 
@@ -80,16 +90,54 @@ class VirtualTouchscreen:
     slot_count = MAX_SLOTS
 
     def __init__(self, width, height, name=DEVICE_NAME):
+        self._device_lock = threading.RLock()
+        self.state = "UNAVAILABLE"
+        self._retry_after = 0.0
         self.max_x = max(1, width - 1)
         self.max_y = max(1, height - 1)
         self.description = f"uinput touchscreen '{name}'"
+        self._name = name
         self._fd = os.open(UINPUT_PATH, os.O_WRONLY | os.O_NONBLOCK)
         self._active_slots = set()
         self._next_tracking_id = 1
         try:
             self._configure(name)
+            self.state = "READY"
         except OSError:
             os.close(self._fd)
+            raise
+
+    @_device_guard
+    def recover(self):
+        """Destroy a potentially partially updated device and recreate it.
+
+        The kernel may have consumed some events even when write fails. A new
+        device is the only reliable way to clear all its multitouch slots.
+        """
+        if self.state == "CLOSED":
+            raise OSError("touch device is closed")
+        if self.state == "UNAVAILABLE" and time.monotonic() < self._retry_after:
+            raise OSError("touch device recovery is cooling down")
+        self.state = "RECOVERING"
+        if self._fd is not None:
+            try:
+                fcntl.ioctl(self._fd, UI_DEV_DESTROY)
+            except OSError:
+                pass
+            os.close(self._fd)
+            self._fd = None
+        self._active_slots.clear()
+        try:
+            fd = os.open(UINPUT_PATH, os.O_WRONLY | os.O_NONBLOCK)
+            self._fd = fd
+            self._configure(self._name)
+            self.state = "READY"
+        except Exception:
+            if self._fd is not None:
+                os.close(self._fd)
+                self._fd = None
+            self.state = "UNAVAILABLE"
+            self._retry_after = time.monotonic() + 1.0
             raise
 
     def _configure(self, name):
@@ -125,7 +173,10 @@ class VirtualTouchscreen:
 
     # ---- public API: one call = one complete, synced touch update --------- #
 
+    @_device_guard
     def down(self, slot, x, y):
+        if self._fd is None:
+            self.recover()
         if not 0 <= slot < MAX_SLOTS:
             return
         if slot in self._active_slots:          # never left: treat as a move
@@ -143,6 +194,7 @@ class VirtualTouchscreen:
                        (EV_ABS, ABS_X, px), (EV_ABS, ABS_Y, py)]
         self._emit(events)
 
+    @_device_guard
     def move(self, slot, x, y):
         if slot not in self._active_slots:
             return
@@ -154,6 +206,7 @@ class VirtualTouchscreen:
             events += [(EV_ABS, ABS_X, px), (EV_ABS, ABS_Y, py)]
         self._emit(events)
 
+    @_device_guard
     def up(self, slot):
         if slot not in self._active_slots:
             return
@@ -164,12 +217,22 @@ class VirtualTouchscreen:
             events.append((EV_KEY, BTN_TOUCH, 0))
         self._emit(events)
 
+    @_device_guard
     def release_all(self):
         """Lift every finger (a phone vanished mid-gesture)."""
         for slot in sorted(self._active_slots):
             self.up(slot)
 
     def close(self):
+        if not self._device_lock.acquire(timeout=1.0):
+            raise TimeoutError("touch device is still busy; it will close on process exit")
+        try:
+            self._close_locked()
+        finally:
+            self._device_lock.release()
+
+    def _close_locked(self):
+        self.state = "CLOSED"
         if self._fd is None:
             return
         try:
@@ -198,4 +261,10 @@ class VirtualTouchscreen:
         packed = b"".join(INPUT_EVENT.pack(sec, usec, etype, code, value)
                           for etype, code, value in events)
         packed += INPUT_EVENT.pack(sec, usec, EV_SYN, SYN_REPORT, 0)
-        os.write(self._fd, packed)
+        offset = 0
+        while offset < len(packed):
+            written = os.write(self._fd, packed[offset:])
+            # A short write at a non-event boundary cannot safely be resumed.
+            if written <= 0 or written % INPUT_EVENT.size:
+                raise OSError("partial uinput event write")
+            offset += written

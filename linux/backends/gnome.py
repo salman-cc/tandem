@@ -461,64 +461,172 @@ class _DBusWorker:
 
 
 class MutterTouchscreen:
-    """Touches injected through a RemoteDesktop session onto our stream.
+    """Generation-aware, fail-closed asynchronous Mutter touch surface.
 
-    Mutter takes coordinates in the stream's own pixel space (the virtual
-    monitor's width x height), so fractions from the phone are scaled by the
-    monitor size we asked for.
-
-    Calls never block the caller: gnome-shell answers on its main loop,
-    which is busiest exactly while a drag is being composited, and a
-    synchronous round-trip per event would stall the thread that also sends
-    the video. Each call is sent asynchronously from a _DBusWorker. Down and
-    up are always sent, in order; motion is coalesced per finger while
-    MAX_IN_FLIGHT calls are unanswered, so a slow gnome-shell sees fewer,
-    newer positions instead of a growing backlog.
+    A D-Bus timeout/cancellation cannot undo a request already submitted to
+    Mutter. If its outcome is uncertain, quarantine input until the user
+    restarts Tandem's linked RemoteDesktop/screencast session.
     """
 
     slot_count = 10
     MAX_IN_FLIGHT = 4
+    MAX_QUEUED = 256
+    MAX_OUTSTANDING = 256
+    REPLY_DEADLINE = 2.0
+    RESTART_REASON = "GNOME touch state uncertain; stop and restart Tandem"
 
     def __init__(self, bus, rd_session, stream_path, width, height):
         self.description = "Mutter RemoteDesktop touch on the virtual monitor"
-        self._bus = bus
-        self._session = rd_session
-        self._stream = stream_path
-        self._width = width
-        self._height = height
+        self._bus, self._session, self._stream = bus, rd_session, stream_path
+        self._width, self._height = width, height
         self._active_slots = set()
-        self._warned = False
+        self._state_lock = threading.RLock()
+        self._epoch = 0
+        self.state = "IDLE"
+        self.last_request_state = "IDLE"
+        self._queued = 0
+        # An UP can be between local slot removal and worker enqueue. Until
+        # enqueue finishes the remote contact may still be down.
+        self._pending_ups = 0
+        self._requests = {}              # request ID -> originating epoch
+        self._next_request = 0
+        self._pending_motion = {}        # slot -> (x, y, epoch)
+        self._on_failure = None
         self._worker = _DBusWorker("tandem-mutter-touch")
-        # Worker-thread state only (no lock needed):
-        self._in_flight = 0
-        self._pending_motion = {}         # slot -> (px, py), newest only
+        self._watch_stop = threading.Event()
+        threading.Thread(target=self._watch_deadlines, daemon=True,
+                         name="tandem-touch-watch").start()
+
+    def _watch_deadlines(self):
+        while not self._watch_stop.wait(0.25):
+            with self._state_lock:
+                expired = any(epoch == self._epoch and deadline <= time.monotonic()
+                              for epoch, deadline in self._requests.values())
+                notify = expired and self._quarantine_locked()
+            if notify:
+                self._notify_failure()
+
+    @property
+    def available(self):
+        with self._state_lock:
+            return self.state not in ("STATE_UNCERTAIN", "CLOSED_LOCAL")
+
+    def set_failure_handler(self, callback):
+        self._on_failure = callback
+
+    def _notify_failure(self):
+        log("warning: " + self.RESTART_REASON)
+        if self._on_failure:
+            try:
+                self._on_failure(self.RESTART_REASON)
+            except Exception as e:
+                # Quarantine remains in force even if notifying a phone fails.
+                log(f"warning: could not report touch quarantine ({e})")
+
+    def _quarantine_locked(self):
+        if self.state in ("STATE_UNCERTAIN", "CLOSED_LOCAL"):
+            return False
+        self._epoch += 1
+        self.state = "STATE_UNCERTAIN"
+        self.last_request_state = "CANCEL_REQUESTED"
+        self._active_slots.clear()
+        self._pending_motion.clear()
+        return True
+
+    def invalidate_generation(self):
+        """Fence queued work before the daemon establishes a new generation."""
+        with self._state_lock:
+            if self.state in ("STATE_UNCERTAIN", "CLOSED_LOCAL"):
+                return
+            # Even an acknowledged DOWN may leave a remote contact active.
+            uncertain = bool(self._active_slots or self._queued or self._pending_ups or
+                             self._requests or self._pending_motion)
+            if uncertain:
+                notify = self._quarantine_locked()
+            else:
+                self._epoch += 1
+                notify = False
+        if notify:
+            self._notify_failure()
+
+    def _queue(self, operation):
+        with self._state_lock:
+            if self.state in ("STATE_UNCERTAIN", "CLOSED_LOCAL"):
+                return False
+            if self._queued >= self.MAX_QUEUED:
+                notify = self._quarantine_locked()
+            else:
+                notify = False
+                epoch = self._epoch
+                self._queued += 1
+                self.last_request_state = self.state = "REQUEST_QUEUED"
+                def run():
+                    with self._state_lock:
+                        self._queued -= 1
+                        if epoch != self._epoch or self.state in ("STATE_UNCERTAIN", "CLOSED_LOCAL"):
+                            return
+                        try:
+                            operation(epoch)
+                        except Exception as e:
+                            log(f"warning: could not submit GNOME touch ({e})")
+                            failed = self._quarantine_locked()
+                        else:
+                            failed = False
+                    if failed:
+                        self._notify_failure()
+                try:
+                    self._worker.run(run)
+                    return True
+                except Exception:
+                    self._queued -= 1
+                    notify = self._quarantine_locked()
+        if notify:
+            self._notify_failure()
+        return False
 
     def down(self, slot, x, y):
-        self._active_slots.add(slot)
-        px, py = self._to_pixels(x, y)
-        self._worker.run(lambda: self._send_now(
-            slot, "NotifyTouchDown", "(sudd)", (self._stream, slot, px, py)))
+        with self._state_lock:
+            if not self.available:
+                return
+            self._active_slots.add(slot)
+            px, py = self._to_pixels(x, y)
+        self._queue(lambda epoch: self._send_now(
+            slot, "NotifyTouchDown", "(sudd)", (self._stream, slot, px, py), epoch))
 
     def move(self, slot, x, y):
-        if slot in self._active_slots:
+        with self._state_lock:
+            if slot not in self._active_slots or not self.available:
+                return
             px, py = self._to_pixels(x, y)
-            self._worker.run(lambda: self._send_motion(slot, px, py))
+        self._queue(lambda epoch: self._send_motion(slot, px, py, epoch))
 
     def up(self, slot):
-        if slot in self._active_slots:
+        with self._state_lock:
+            if slot not in self._active_slots or not self.available:
+                return
             self._active_slots.discard(slot)
-            self._worker.run(lambda: self._send_now(
-                slot, "NotifyTouchUp", "(u)", (slot,)))
+            self._pending_ups += 1
+        try:
+            self._queue(lambda epoch: self._send_now(slot, "NotifyTouchUp", "(u)", (slot,), epoch))
+        finally:
+            with self._state_lock:
+                self._pending_ups -= 1
 
     def release_all(self):
-        for slot in sorted(self._active_slots):
+        with self._state_lock:
+            slots = sorted(self._active_slots)
+        for slot in slots:
             self.up(slot)
 
     def close(self):
-        """Lift every finger and let the calls go out before the session is
-        stopped in teardown(), then end the worker thread."""
-        self.release_all()
-        self._worker.drain(1.0)
+        # Queued work is fenced locally. Stopping the linked RemoteDesktop
+        # session in backend.teardown() is what clears remote state.
+        with self._state_lock:
+            self._epoch += 1
+            self.state = "CLOSED_LOCAL"
+            self._active_slots.clear()
+            self._pending_motion.clear()
+        self._watch_stop.set()
         self._worker.stop()
 
     def _to_pixels(self, x, y):
@@ -526,43 +634,66 @@ class MutterTouchscreen:
         y = min(max(y, 0.0), 1.0)
         return x * (self._width - 1), y * (self._height - 1)
 
-    # -- worker thread ------------------------------------------------------ #
-
-    def _send_motion(self, slot, px, py):
-        if self._in_flight >= self.MAX_IN_FLIGHT:
-            self._pending_motion[slot] = (px, py)  # replaced by newer ones
+    # The worker owns D-Bus scheduling; state lock fences it against reset.
+    def _send_motion(self, slot, px, py, epoch):
+        if len(self._requests) >= self.MAX_IN_FLIGHT:
+            self._pending_motion[slot] = (px, py, epoch)
             return
         self._pending_motion.pop(slot, None)
-        self._call("NotifyTouchMotion", "(sudd)", (self._stream, slot, px, py))
+        self._call("NotifyTouchMotion", "(sudd)", (self._stream, slot, px, py), epoch)
 
-    def _send_now(self, slot, method, signature, values):
-        """Down / up: never coalesced or dropped. A finger's held-back
-        motion goes first so its last position isn't lost."""
+    def _send_now(self, slot, method, signature, values, epoch):
         held = self._pending_motion.pop(slot, None)
-        if held:
-            self._call("NotifyTouchMotion", "(sudd)",
-                       (self._stream, slot, *held))
-        self._call(method, signature, values)
+        if held and held[2] == epoch:
+            self._call("NotifyTouchMotion", "(sudd)", (self._stream, slot, held[0], held[1]), epoch)
+        self._call(method, signature, values, epoch)
 
-    def _call(self, method, signature, values):
-        self._bus.call(RD_BUS, self._session, RD_SESSION_IFACE, method,
-                       GLib.Variant(signature, values), None,
-                       Gio.DBusCallFlags.NO_AUTO_START, 1000, None,
-                       self._on_reply, None)
-        self._in_flight += 1               # only once a reply is owed
+    def _call(self, method, signature, values, epoch):
+        if len(self._requests) >= self.MAX_OUTSTANDING:
+            raise OSError("too many unacknowledged GNOME touch requests")
+        self._next_request += 1
+        token = self._next_request
+        self._requests[token] = (epoch, time.monotonic() + self.REPLY_DEADLINE)
+        self.last_request_state = self.state = "REQUEST_IN_FLIGHT"
+        try:
+            self._bus.call(RD_BUS, self._session, RD_SESSION_IFACE, method,
+                           GLib.Variant(signature, values), None,
+                           Gio.DBusCallFlags.NO_AUTO_START, 1000, None,
+                           self._on_reply, token)
+        except Exception:
+            self._requests.pop(token, None)
+            raise
 
-    def _on_reply(self, bus, result, *_user_data):
-        self._in_flight -= 1
+    def _on_reply(self, bus, result, token):
         try:
             bus.call_finish(result)
+            error = None
         except Exception as e:
-            if not self._warned:          # once, not at 120 events/s
-                self._warned = True
-                log(f"warning: touch event rejected by Mutter ({e})")
-        # A reply frees a slot: send the newest held-back motion, if any.
-        if self._pending_motion and self._in_flight < self.MAX_IN_FLIGHT:
-            slot, (px, py) = next(iter(self._pending_motion.items()))
-            self._send_motion(slot, px, py)
+            error = e
+        with self._state_lock:
+            request = self._requests.pop(token, None)
+            epoch = request[0] if request else None
+            # Late callbacks only retire bookkeeping. They cannot restore the
+            # session or flush pending motion from a later generation.
+            if epoch is None or epoch != self._epoch or not self.available:
+                return
+            if error:
+                log(f"warning: GNOME touch acknowledgement failed ({error})")
+                notify = self._quarantine_locked()
+            else:
+                notify = False
+                self.last_request_state = "ACKNOWLEDGED"
+                self.state = ("REQUEST_IN_FLIGHT" if self._requests else
+                              "REQUEST_QUEUED" if self._queued else
+                              "ACTIVE" if self._active_slots else "IDLE")
+                if self._pending_motion and len(self._requests) < self.MAX_IN_FLIGHT:
+                    slot, (px, py, pending_epoch) = next(iter(self._pending_motion.items()))
+                    try:
+                        self._send_motion(slot, px, py, pending_epoch)
+                    except Exception:
+                        notify = self._quarantine_locked()
+        if notify:
+            self._notify_failure()
 
 
 # --------------------------------------------------------------------------- #

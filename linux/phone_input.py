@@ -69,36 +69,70 @@ class TouchRouter:
 
     def __init__(self, surface, slot_count):
         self.surface = surface
+        self._slot_count = slot_count
         self._free_slots = list(range(slot_count))
         self._slot_of = {}            # (client, finger) -> device slot
-        self._lock = threading.Lock()
+        self._lock = threading.RLock()
 
     def handle(self, client, action, finger, x, y):
         with self._lock:
-            if action == TOUCH_CANCEL:
-                self._lift_all_of(client)
-                return
-            key = (client, finger)
-            slot = self._slot_of.get(key)
-            if action == TOUCH_DOWN:
-                if slot is None:
-                    if not self._free_slots:
-                        return            # more fingers than the device has
-                    if sum(1 for k in self._slot_of
-                           if k[0] is client) >= MAX_FINGERS_PER_CLIENT:
-                        return            # this phone already has its share
-                    slot = self._free_slots.pop(0)
-                    self._slot_of[key] = slot
-                self.surface.down(slot, x, y)
-            elif action == TOUCH_MOVE and slot is not None:
-                self.surface.move(slot, x, y)
-            elif action == TOUCH_UP and slot is not None:
-                self.surface.up(slot)
-                self._release_slot(key)
+            try:
+                self._handle_locked(client, action, finger, x, y)
+            except Exception:
+                self._recover_locked()
+                raise
+
+    def _handle_locked(self, client, action, finger, x, y):
+        if not getattr(self.surface, "available", True):
+            return
+        if action == TOUCH_CANCEL:
+            self._lift_all_of(client)
+            return
+        key = (client, finger)
+        slot = self._slot_of.get(key)
+        if action == TOUCH_DOWN:
+            if slot is None:
+                if not self._free_slots:
+                    return            # more fingers than the device has
+                if sum(1 for k in self._slot_of
+                       if k[0] is client) >= MAX_FINGERS_PER_CLIENT:
+                    return            # this phone already has its share
+                slot = self._free_slots.pop(0)
+                self._slot_of[key] = slot
+            self.surface.down(slot, x, y)
+        elif action == TOUCH_MOVE and slot is not None:
+            self.surface.move(slot, x, y)
+        elif action == TOUCH_UP and slot is not None:
+            self.surface.up(slot)
+            self._release_slot(key)
+
+    def forget_all(self):
+        """Discard local bookkeeping when the surface is quarantined."""
+        with self._lock:
+            self._slot_of.clear()
+            self._free_slots = list(range(self._slot_count))
 
     def client_gone(self, client):
         with self._lock:
-            self._lift_all_of(client)
+            try:
+                self._lift_all_of(client)
+            except Exception:
+                self._recover_locked()
+                raise
+
+    def _recover_locked(self):
+        # A failed/partial write may have reached the device. Reset every
+        # gesture, not just the one whose write failed.
+        self._slot_of.clear()
+        self._free_slots = list(range(self._slot_count))
+        try:
+            recover = getattr(self.surface, "recover", None)
+            if recover:
+                recover()
+            else:
+                self.surface.release_all()
+        except Exception as e:
+            log(f"warning: touch device recovery failed ({e!r})")
 
     def _lift_all_of(self, client):
         # Free every slot first, then lift: one failed up() (uinput error)
@@ -198,7 +232,14 @@ class InputWorker:
                 if action == self._GONE:
                     self._router.client_gone(client)
                 else:
-                    self._router.handle(client, action, finger, x, y)
+                    # Events queued before revocation must not be injected
+                    # after the generation has been invalidated.
+                    protected = getattr(client, "protected", None)
+                    operation = lambda: self._router.handle(client, action, finger, x, y)
+                    if protected:
+                        protected(operation)
+                    else:
+                        operation()
             except Exception as e:
                 # e.g. a uinput write error: log it, keep serving touches
                 self._errors += 1
@@ -220,18 +261,41 @@ class PhoneInput:
         self._worker = InputWorker(self.router) if self.router else None
         self._authorized = set()      # clients allowed to send touches
         self._lock = threading.Lock()
+        if touch_surface and hasattr(touch_surface, "set_failure_handler"):
+            touch_surface.set_failure_handler(self._surface_failed)
+
+    def _surface_failed(self, reason):
+        with self._lock:
+            clients = list(self._authorized)
+            self._authorized.clear()
+            self.unavailable_reason = reason
+        if self.router:
+            self.router.forget_all()
+        for client in clients:
+            client.send_message(FRAME_INPUT_STATE, json.dumps(
+                {"touch": False, "reason": reason}).encode())
+
+    def invalidate_generation(self):
+        if self.router:
+            invalidate = getattr(self.router.surface, "invalidate_generation", None)
+            if invalidate:
+                invalidate()
 
     def on_admitted(self, client):
         """A phone passed the pairing handshake: tell it whether it may touch."""
-        allowed = self.router is not None
+        allowed = (self.router is not None and
+                   getattr(self.router.surface, "available", True))
         reason = "" if allowed else (self.unavailable_reason
                                      or "touch is off on the computer")
         if allowed:
             with self._lock:
                 # The phone may already be gone (its I/O thread runs from the
                 # start, so on_disconnect can come first): don't keep it.
-                if client.alive:
+                if client.alive and getattr(self.router.surface, "available", True):
                     self._authorized.add(client)
+                else:
+                    allowed = False
+                    reason = self.unavailable_reason or "touch is unavailable"
         log(f"client {client.addr[0]}: touch "
             + ("enabled" if allowed else f"disabled ({reason})"))
         client.send_message(FRAME_INPUT_STATE, json.dumps(
@@ -262,6 +326,8 @@ class PhoneInput:
         with self._lock:
             if client not in self._authorized:
                 return
+        if not getattr(self.router.surface, "available", True):
+            return
         action, finger, raw_x, raw_y = TOUCH_BODY.unpack(body)
         self._worker.submit(client, action, finger,
                             raw_x / COORD_SCALE, raw_y / COORD_SCALE)

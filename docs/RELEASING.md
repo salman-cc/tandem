@@ -29,8 +29,12 @@ already installed. The release key lives outside the repository:
 
 **Back up both** in a password manager or on an encrypted drive. If they are lost,
 every user must uninstall the app before the next version can be installed. Never
-commit them. Without these properties, `assembleRelease` falls back to the debug
-key. That is fine for local testing, but such a build must not be published.
+commit them. `assembleRelease` fails without `TANDEM_KEYSTORE`,
+`TANDEM_KEYSTORE_PASSWORD`, and `TANDEM_KEY_ALIAS`; `TANDEM_KEY_PASSWORD`
+defaults to the store password. Gradle validates the keystore and password during
+signing. For local testing only, with no release credentials configured, use
+`./gradlew :app:assembleRelease -Ptandem.allowDebugRelease=true`. Never publish
+that debug-signed build.
 
 The build reads the `TANDEM_*` names. It also accepts the older `ASEXT_*` names as
 a fallback (see `android/app/build.gradle.kts`).
@@ -74,7 +78,18 @@ The 0.5.0 release notes describe the rename.
    (cd dist && sha256sum Tandem-$V.apk Tandem.apk Tandem-$V-debug.apk tandem-linux.tar.gz > SHA256SUMS)
    ```
 
-3. Commit, tag and publish:
+3. Verify the artifact and compare the displayed SHA-256 certificate digest
+   with the independently recorded release certificate fingerprint:
+
+   ```bash
+   "$ANDROID_HOME/build-tools/<version>/apksigner" verify --verbose --print-certs dist/Tandem-$V.apk
+   (cd dist && sha256sum -c SHA256SUMS)
+   ```
+
+   Debug-signed local test artifacts must never be published. Store the expected
+   certificate fingerprint separately from the artifacts.
+
+4. Commit, tag and publish:
 
    ```bash
    git tag -a v$V -m "Tandem $V" && git push origin main v$V

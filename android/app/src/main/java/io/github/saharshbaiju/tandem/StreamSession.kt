@@ -20,6 +20,7 @@ import java.net.InetSocketAddress
 import java.net.Socket
 import java.net.SocketTimeoutException
 import java.nio.ByteBuffer
+import java.util.concurrent.Executors
 import java.util.concurrent.LinkedBlockingQueue
 import java.util.concurrent.TimeUnit
 import java.util.concurrent.atomic.AtomicBoolean
@@ -294,64 +295,77 @@ class StreamSession(
      */
     private fun connectAny(): Connected {
         val hosts = target.candidateHosts
-        val connected = LinkedBlockingQueue<Pair<Int, Socket>>()
+        if (hosts.isEmpty()) throw IOException("no computer addresses configured")
+        val connected = LinkedBlockingQueue<Connected>()
         val errors = arrayOfNulls<Exception>(hosts.size)
         val pending = AtomicInteger(hosts.size)
-        val gaveUp = AtomicBoolean(false)
-
-        hosts.forEachIndexed { i, host ->
-            Thread({
-                val s = Socket()
-                try {
-                    // DNS (for a typed hostname) can't be bounded here; the
-                    // deadline below is, and a late result closes itself.
-                    val address = InetAddress.getByName(host)
-                    bindToNetwork(s, address)
-                    s.tcpNoDelay = true
-                    // DSCP AF41 (as the daemon marks video): Wi-Fi WMM sends
-                    // touches in the video queue, not best effort. Ignored
-                    // by networks that don't honour it.
-                    try { s.trafficClass = DSCP_AF41 } catch (_: Exception) {}
-                    s.connect(InetSocketAddress(address, port), CONNECT_TIMEOUT_MS)
-                    val entry = i to s
-                    connected.put(entry)
-                    // Whoever removes the entry closes it: us here if the
-                    // caller already gave up, otherwise the caller.
-                    if (gaveUp.get() && connected.remove(entry)) closeQuietly(s)
-                } catch (e: Exception) {
-                    errors[i] = e
-                    closeQuietly(s)
-                } finally {
-                    pending.decrementAndGet()
-                }
-            }, "connect-$host").apply { isDaemon = true }.start()
+        val lock = Any()
+        val sockets = mutableSetOf<Socket>()
+        var done = false
+        val executor = Executors.newFixedThreadPool(minOf(hosts.size, MAX_CONNECT_CONCURRENCY)) { task ->
+            Thread(task, "connect-attempt").apply { isDaemon = true }
         }
-
-        val deadline = SystemClock.elapsedRealtime() + CONNECT_TIMEOUT_MS + 500L
+        val timer = Executors.newSingleThreadScheduledExecutor { task ->
+            Thread(task, "connect-timeouts").apply { isDaemon = true }
+        }
         try {
-            while (running) {
-                val next = connected.poll(50, TimeUnit.MILLISECONDS)
-                if (next == null) {
-                    if (pending.get() == 0 && connected.isEmpty()) break
-                    if (SystemClock.elapsedRealtime() > deadline) break
-                    continue
-                }
-                val (i, raw) = next
-                try {
-                    socket = raw   // so stop() can abort a handshake in progress
-                    raw.soTimeout = HANDSHAKE_TIMEOUT_MS
-                    val (tls, fingerprint) = SecureChannel.wrap(raw, hosts[i], port,
-                        target.pinnedFingerprint)
-                    return Connected(hosts[i], raw, tls, fingerprint)
-                } catch (e: Exception) {
-                    errors[i] = e
-                    closeQuietly(raw)
-                    if (running) Log.w(TAG, "${hosts[i]}: TLS failed, trying other addresses", e)
+            hosts.forEachIndexed { i, host ->
+                executor.execute {
+                    val raw = Socket()
+                    try {
+                        synchronized(lock) {
+                            if (done) return@execute
+                            sockets.add(raw)
+                        }
+                        val address = SharedDnsResolver.instance.resolve(host, DNS_TIMEOUT_MS)
+                        bindToNetwork(raw, address)
+                        raw.tcpNoDelay = true
+                        try { raw.trafficClass = DSCP_AF41 } catch (_: Exception) {}
+                        raw.connect(InetSocketAddress(address, port), CONNECT_TIMEOUT_MS)
+                        raw.soTimeout = HANDSHAKE_TIMEOUT_MS
+                        // soTimeout bounds individual reads; the watchdog also
+                        // bounds a peer that trickles data throughout TLS.
+                        val timeout = timer.schedule({ closeQuietly(raw) },
+                            HANDSHAKE_TIMEOUT_MS.toLong(), TimeUnit.MILLISECONDS)
+                        val (tls, fingerprint) = try {
+                            SecureChannel.wrap(raw, host, port, target.pinnedFingerprint)
+                        } finally {
+                            timeout.cancel(false)
+                        }
+                        synchronized(lock) {
+                            if (!done) connected.offer(Connected(host, raw, tls, fingerprint))
+                            else closeQuietly(tls)
+                        }
+                    } catch (e: Exception) {
+                        errors[i] = e
+                        closeQuietly(raw)
+                        synchronized(lock) { sockets.remove(raw) }
+                    } finally {
+                        pending.decrementAndGet()
+                    }
                 }
             }
+            // Each bounded worker gets a TCP and a TLS deadline. A stalled TLS
+            // endpoint cannot hold up the other workers.
+            val deadline = SystemClock.elapsedRealtime() +
+                ((hosts.size + MAX_CONNECT_CONCURRENCY - 1) / MAX_CONNECT_CONCURRENCY) *
+                (DNS_TIMEOUT_MS + CONNECT_TIMEOUT_MS + HANDSHAKE_TIMEOUT_MS + 500L)
+            while (running && SystemClock.elapsedRealtime() < deadline) {
+                val winner = connected.poll(50, TimeUnit.MILLISECONDS)
+                if (winner != null) {
+                    synchronized(lock) { sockets.remove(winner.raw) }
+                    return winner
+                }
+                if (pending.get() == 0 && connected.isEmpty()) break
+            }
         } finally {
-            gaveUp.set(true)
-            while (true) closeQuietly((connected.poll() ?: break).second)
+            synchronized(lock) {
+                done = true
+                sockets.forEach { closeQuietly(it) }
+                sockets.clear()
+            }
+            executor.shutdownNow()
+            timer.shutdownNow()
         }
         if (!running) throw IOException("stopped")
         throw connectFailure(hosts, errors)
@@ -500,8 +514,7 @@ class StreamSession(
      * decoder and recovers it locally (resync to the next IDR + KEYQ).
      */
     private inner class Feeder : Thread("stream-decode") {
-        private val queue = LinkedBlockingQueue<QueuedNal>()
-        private val queuedBytes = AtomicLong(0)
+        private val queue = BoundedNalQueue<QueuedNal>(MAX_QUEUED_BYTES) { it.nal.size }
         @Volatile private var active = true
 
         private val assembler = AccessUnitAssembler()
@@ -517,27 +530,23 @@ class StreamSession(
         private lateinit var decoder: VideoDecoder
 
         fun offer(nal: ByteArray) {
-            if (queuedBytes.addAndGet(nal.size.toLong()) > MAX_QUEUED_BYTES) {
+            if (!queue.offerOrReset(QueuedNal(nal, System.nanoTime()), DISCONTINUITY)) {
                 // The decoder isn't keeping up at all: don't grow without bound.
                 // The stale data was all in this queue (nothing left in the
                 // socket to read past), so the keyframe can be asked for now.
-                skipBacklog()
                 sender?.requestKeyframe()
                 return
             }
-            queue.put(QueuedNal(nal, System.nanoTime()))
         }
 
         /** The reader is skipping a receive backlog: drop what's queued, resync. */
         fun skipBacklog() {
-            queue.clear()
-            queuedBytes.set(0)
-            queue.put(DISCONTINUITY)
+            queue.replaceWith(DISCONTINUITY)
         }
 
         fun shutdownAndJoin() {
             active = false
-            queue.offer(DISCONTINUITY)   // wake it
+            queue.replaceWith(DISCONTINUITY)   // wake it
             try { join(1500) } catch (_: InterruptedException) {}
         }
 
@@ -561,7 +570,7 @@ class StreamSession(
                     // In multi-slice streams wait briefly for the next slice;
                     // otherwise wake regularly for the health checks.
                     val waitMs = if (assembler.hasPicture) SLICE_WAIT_MS else HEALTH_POLL_MS
-                    val item = queue.poll(waitMs, TimeUnit.MILLISECONDS)
+                    val item = queue.poll(waitMs)
                     checkHealth()
                     when {
                         item == null -> assembler.take()?.let { submit(it) }
@@ -571,7 +580,6 @@ class StreamSession(
                             startResync("skipping a receive backlog", askForKeyframe = false)
                         }
                         else -> {
-                            queuedBytes.addAndGet(-item.nal.size.toLong())
                             if (isLagging(item)) catchUp() else process(item.nal)
                         }
                     }
@@ -682,7 +690,6 @@ class StreamSession(
         private fun catchUp() {
             lastCatchUpMs = SystemClock.elapsedRealtime()
             queue.clear()
-            queuedBytes.set(0)
             assembler.clear()
             startResync("decoder fell more than $MAX_DECODE_LAG_MS ms behind")
         }
@@ -790,6 +797,8 @@ class StreamSession(
 
     companion object {
         private const val TAG = "StreamSession"
+        private const val DNS_TIMEOUT_MS = 2000L
+        private const val MAX_CONNECT_CONCURRENCY = 4
         private const val CONNECT_TIMEOUT_MS = 3000
         /** The daemon PINGs after 1 s of silence, so 4 s without data is a dead link. */
         private const val READ_TIMEOUT_MS = 4000

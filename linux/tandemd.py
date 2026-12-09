@@ -255,7 +255,7 @@ class Client:
     only touches it under its own lock.
     """
 
-    def __init__(self, sock, addr, on_dead, on_message=None):
+    def __init__(self, sock, addr, on_dead, on_message=None, guard=None):
         self.sock = sock
         self.addr = addr
         self.started = False        # True once it has a keyframe to decode from
@@ -272,6 +272,7 @@ class Client:
         self._lock = threading.Lock()
         self._on_dead = on_dead
         self._on_message = on_message
+        self._guard = guard
         self._more = False          # RECV_BUDGET ran out: read again, don't wait
         self._rx_window = time.monotonic()    # incoming-frame rate limit
         self._rx_frames = 0
@@ -282,6 +283,11 @@ class Client:
         sock.setblocking(False)
         threading.Thread(target=self._io_loop, daemon=True,
                          name=f"client-{addr[0]}").start()
+
+    def protected(self, operation):
+        if self._guard:
+            return self._guard(operation)
+        return True, operation()
 
     # ---- producer side (any thread) --------------------------------------- #
 
@@ -418,7 +424,11 @@ class Client:
                         # show no progress for seconds. The retry after
                         # SSLWantWrite passes the same slice, as OpenSSL needs.
                         end = min(len(out), sent + SEND_SLICE)
-                        sent += self.sock.send(memoryview(out)[sent:end])
+                        allowed, count = self.protected(
+                            lambda: self.sock.send(memoryview(out)[sent:end]))
+                        if not allowed:
+                            break
+                        sent += count
                         last_send = time.monotonic()
                     except (ssl.SSLWantWriteError, ssl.SSLWantReadError):
                         pass         # buffer full / TLS wants a read first
@@ -494,7 +504,10 @@ class Client:
                 self._peer_heartbeats = True
             elif self._on_message:
                 try:
-                    self._on_message(self, frame_type, body)
+                    allowed, _ = self.protected(
+                        lambda: self._on_message(self, frame_type, body))
+                    if not allowed:
+                        return False
                 except Exception as e:
                     # A touch/input bug must never end the video connection.
                     log(f"client {self.addr[0]}: error handling "
@@ -612,7 +625,7 @@ class Broadcaster:
         with self._lock:
             return len(self._clients) >= MAX_CLIENTS
 
-    def add(self, sock, addr):
+    def add(self, sock, addr, guard=None):
         """Start streaming to a phone that passed the pairing handshake."""
         with self._lock:
             if len(self._clients) >= MAX_CLIENTS:
@@ -623,7 +636,7 @@ class Broadcaster:
                 log(f"client {addr[0]} refused: {MAX_CLIENTS} phones already "
                     "connected")
                 return
-            c = Client(sock, addr, self._remove, self._on_client_message)
+            c = Client(sock, addr, self._remove, self._on_client_message, guard)
             c.send_message(FRAME_BANNER, self.banner_payload)
             # Replay the current GOP: the decoder catches up to "now"
             # instantly, even if the desktop is static.
@@ -648,6 +661,10 @@ class Broadcaster:
         if self.phone_input:
             self.phone_input.on_disconnect(c)   # lift fingers it left down
         log(f"client disconnected: {c.addr[0]}:{c.addr[1]} (total {n})")
+
+    def invalidate_input(self):
+        if self.phone_input:
+            self.phone_input.invalidate_generation()
 
     def close_all(self):
         with self._lock:
@@ -1197,7 +1214,8 @@ def admit(sock, addr, broadcaster, gatekeeper, slot):
                 log(f"client {addr[0]} refused: {MAX_CLIENTS} phones already "
                     "connected")
             return
-        tls, app = gatekeeper.handshake(sock)
+        key, generation = gatekeeper.snapshot(broadcaster)
+        tls, app = gatekeeper.handshake(sock, key)
     except secure_link.Abandoned:
         sock.close()              # the app's parallel connect: another address won
         return
@@ -1228,7 +1246,8 @@ def admit(sock, addr, broadcaster, gatekeeper, slot):
     app = _printable(app)
     log(f"client {addr[0]} paired" + (f" (app {app})" if app else ""))
     try:
-        broadcaster.add(tls, addr)
+        if not gatekeeper.admit_if_current(broadcaster, generation, tls, addr):
+            log(f"client {addr[0]} rejected: pairing key changed")
     except OSError as e:
         log(f"client {addr[0]} failed after pairing ({e})")
 
@@ -1428,12 +1447,11 @@ def main():
             """Apply SIGUSR1 reloads off the signal handler (D-Bus / hyprctl),
             and drop every phone when the pairing key is reset."""
             while not stop_evt.is_set():
-                if gatekeeper.key_changed():
+                if gatekeeper.revoke_changed(broadcaster):
                     # "Forget paired phones": phones holding the old key must
                     # not keep watching / touching. They reconnect, fail the
                     # handshake and are told to scan the new QR code.
                     log("pairing key changed: disconnecting every phone")
-                    broadcaster.close_all()
                 if not reload_evt.wait(0.5):
                     continue
                 reload_evt.clear()
@@ -1451,6 +1469,10 @@ def main():
                 log("config reloaded (live settings change)")
 
         threading.Thread(target=control_loop, daemon=True).start()
+        if not secure_link.start_key_watcher(
+                gatekeeper.key_path, stop_evt,
+                lambda: gatekeeper.revoke_changed(broadcaster)):
+            log("pairing file watch unavailable; using periodic reconciliation")
 
         failed = not supervise_capture(backend, stream, broadcaster,
                                        stop_evt, restart_evt)

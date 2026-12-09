@@ -60,6 +60,33 @@ adb install -r app/build/outputs/apk/debug/app-debug.apk
 The emulator reaches the PC at `10.0.2.2`. More debugging tips are in
 [`ANDROID.md` §7](docs/ANDROID.md#7-developer-install-and-debugging).
 
+## Automated checks
+
+From the repository root (Python 3 and OpenSSL are required):
+
+```bash
+python3 -m compileall -q linux tests
+python3 -m unittest discover -s tests -v
+bash -n install.sh linux/tandem linux/start-tandem.sh linux/python.sh
+```
+
+The Python suite exercises the real v2 handshake, shared proof vectors,
+revocation interleavings, touch failures and mocked installer updates. It does
+not replace testing on a real compositor and device. On a machine with JDK 17
+and Android SDK 36 (and internet access to Gradle and Google Maven):
+
+```bash
+cd android
+./gradlew :app:testDebugUnitTest :app:lintDebug :app:assembleDebug
+```
+
+The Android unit tests use the same `app/src/test/resources/protocol-v2.properties`
+proof vectors as the Python suite. The wrapper pins the Gradle distribution
+checksum from the [Gradle 8.11.1 distribution release](https://github.com/gradle/gradle-distributions/releases/tag/v8.11.1).
+Release signing and verification are described in [RELEASING.md](docs/RELEASING.md).
+See [VALIDATION.md](docs/VALIDATION.md) for JVM-only checks, crash recovery,
+hardware limitations, and branch protection instructions.
+
 ## Pull requests
 
 - Keep each PR to one change. Small PRs get reviewed faster.
