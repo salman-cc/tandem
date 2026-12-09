@@ -1,0 +1,89 @@
+Phase 8 local execution, UTC start: 2026-12-09T06:19:53Z
+Branch: arena/efda0bbc-tandem
+HEAD (worktree is dirty): 497c95e09d26785134b2e3b017b500e394748c24
+Kernel: Linux 6.1.158+
+
+$ python3 -m unittest discover -s tests -v
+test_cross_filesystem_rename_refuses_without_copying (test_cross_filesystem.CrossFilesystemRenameTests.test_cross_filesystem_rename_refuses_without_copying) ... ok
+test_extraction_failure_preserves_old_install (test_install.DownloadTests.test_extraction_failure_preserves_old_install) ... ok
+test_http_error_does_not_fallback (test_install.DownloadTests.test_http_error_does_not_fallback) ... ok
+test_invalid_archive_preserves_old_install (test_install.DownloadTests.test_invalid_archive_preserves_old_install) ... ok
+test_network_failure_preserves_old_install (test_install.DownloadTests.test_network_failure_preserves_old_install) ... ok
+test_unsafe_archive_rejected (test_install.DownloadTests.test_unsafe_archive_rejected) ... ok
+test_committed_invalid_active_preserves_backup (test_install.InstallerTests.test_committed_invalid_active_preserves_backup) ... ok
+test_corrupt_journal_preserves_both_trees (test_install.InstallerTests.test_corrupt_journal_preserves_both_trees) ... ok
+test_corrupt_transaction_marker_fails_closed_preserving_backup (test_install.InstallerTests.test_corrupt_transaction_marker_fails_closed_preserving_backup) ... ok
+test_failure_after_swap_rolls_back (test_install.InstallerTests.test_failure_after_swap_rolls_back) ... ok
+test_first_install_incomplete_stage_is_preserved (test_install.InstallerTests.test_first_install_incomplete_stage_is_preserved) ... ok
+test_first_install_with_valid_stage_is_recovered (test_install.InstallerTests.test_first_install_with_valid_stage_is_recovered) ... ok
+test_interrupted_recovery_copy_not_deleted_without_valid_active (test_install.InstallerTests.test_interrupted_recovery_copy_not_deleted_without_valid_active) ... ok
+test_invalid_backup_never_deletes_valid_active (test_install.InstallerTests.test_invalid_backup_never_deletes_valid_active) ... ok
+test_missing_file_preserves_old_install (test_install.InstallerTests.test_missing_file_preserves_old_install) ... ok
+test_recovery_itself_can_be_interrupted (test_install.InstallerTests.test_recovery_itself_can_be_interrupted) ... ok
+test_replacement_failure_rolls_back (test_install.InstallerTests.test_replacement_failure_rolls_back) ... ok
+test_sigkill_recovery_at_transaction_boundaries (test_install.InstallerTests.test_sigkill_recovery_at_transaction_boundaries) ... ok
+test_successful_update (test_install.InstallerTests.test_successful_update) ... ok
+test_authenticated_handshake_paused_before_admission (test_security.PairingTests.test_authenticated_handshake_paused_before_admission) ... ok
+test_disconnect_before_tls_is_abandoned (test_security.PairingTests.test_disconnect_before_tls_is_abandoned) ... ok
+test_existing_client_closed_and_new_generation_admitted (test_security.PairingTests.test_existing_client_closed_and_new_generation_admitted) ... ok
+test_external_key_replacement_wakes_watcher (test_security.PairingTests.test_external_key_replacement_wakes_watcher) ... ok
+test_handshake_slots_limits (test_security.PairingTests.test_handshake_slots_limits) ... ok
+test_oversized_and_truncated_frames (test_security.PairingTests.test_oversized_and_truncated_frames) ... ok
+test_paused_stale_admission_is_rejected (test_security.PairingTests.test_paused_stale_admission_is_rejected) ... ok
+test_queued_touch_is_not_injected_after_generation_change (test_security.PairingTests.test_queued_touch_is_not_injected_after_generation_change) ... ok
+test_read_deadline (test_security.PairingTests.test_read_deadline) ... ok
+test_replay_proof_changes_with_nonce (test_security.PairingTests.test_replay_proof_changes_with_nonce) ... ok
+test_revocation_serializes_protected_operations (test_security.PairingTests.test_revocation_serializes_protected_operations) ... ok
+test_revoked_client_dispatch_is_blocked (test_security.PairingTests.test_revoked_client_dispatch_is_blocked) ... ok
+test_valid_authentication (test_security.PairingTests.test_valid_authentication) ... ok
+test_wrong_authentication (test_security.PairingTests.test_wrong_authentication) ... ok
+test_proofs_match_android_fixture (test_security.SharedVectorTests.test_proofs_match_android_fixture) ... ok
+test_close_does_not_destroy_device_while_another_thread_owns_it (test_touch.DeviceRecoveryTests.test_close_does_not_destroy_device_while_another_thread_owns_it) ... ok
+test_recovery_closes_old_device_before_recreate_and_cools_down (test_touch.DeviceRecoveryTests.test_recovery_closes_old_device_before_recreate_and_cools_down) ... ok
+test_async_timeout_and_disconnection_quarantine (test_touch.GnomeAsyncTests.test_async_timeout_and_disconnection_quarantine) ... [tandemd] warning: GNOME touch acknowledgement failed (D-Bus timeout)
+[tandemd] warning: GNOME touch state uncertain; stop and restart Tandem
+ok
+test_excess_queued_events_fail_closed (test_touch.GnomeAsyncTests.test_excess_queued_events_fail_closed) ... [tandemd] warning: GNOME touch state uncertain; stop and restart Tandem
+ok
+test_failed_surface_reports_touch_disabled (test_touch.GnomeAsyncTests.test_failed_surface_reports_touch_disabled) ... [tandemd] client test: touch enabled
+[tandemd] warning: GNOME touch acknowledgement failed (disconnected)
+[tandemd] warning: GNOME touch state uncertain; stop and restart Tandem
+[tandemd] client other: touch disabled (GNOME touch state uncertain; stop and restart Tandem)
+ok
+test_fresh_surface_after_local_close_uses_fresh_epoch (test_touch.GnomeAsyncTests.test_fresh_surface_after_local_close_uses_fresh_epoch) ... [tandemd] warning: GNOME touch state uncertain; stop and restart Tandem
+ok
+test_invalidation_after_submission_ignores_late_acknowledgement (test_touch.GnomeAsyncTests.test_invalidation_after_submission_ignores_late_acknowledgement) ... [tandemd] warning: GNOME touch state uncertain; stop and restart Tandem
+ok
+test_invalidation_before_submission_fences_queued_work (test_touch.GnomeAsyncTests.test_invalidation_before_submission_fences_queued_work) ... [tandemd] warning: GNOME touch state uncertain; stop and restart Tandem
+ok
+test_key_change_quarantines_surface_before_new_generation (test_touch.GnomeAsyncTests.test_key_change_quarantines_surface_before_new_generation) ... [tandemd] warning: GNOME touch state uncertain; stop and restart Tandem
+ok
+test_multiple_contacts_clear_locally_and_close_fences_callbacks (test_touch.GnomeAsyncTests.test_multiple_contacts_clear_locally_and_close_fences_callbacks) ... ok
+test_reset_between_local_up_and_queue_is_quarantined (test_touch.GnomeAsyncTests.test_reset_between_local_up_and_queue_is_quarantined) ... [tandemd] warning: GNOME touch state uncertain; stop and restart Tandem
+ok
+test_successful_ack_and_idle_reset_do_not_disable_input (test_touch.GnomeAsyncTests.test_successful_ack_and_idle_reset_do_not_disable_input) ... ok
+test_watchdog_handles_missing_callback (test_touch.GnomeAsyncTests.test_watchdog_handles_missing_callback) ... [tandemd] warning: GNOME touch state uncertain; stop and restart Tandem
+ok
+test_failed_down_and_up_reset_all_slots_and_recover (test_touch.TouchTests.test_failed_down_and_up_reset_all_slots_and_recover) ... ok
+test_partial_write_continues_only_at_event_boundary (test_touch.TouchTests.test_partial_write_continues_only_at_event_boundary) ... ok
+
+----------------------------------------------------------------------
+Ran 49 tests in 5.365s
+
+OK
+
+Python exit code: 0
+
+$ python3 -m compileall -q linux tests
+compileall exit code: 0
+
+$ bash -n install.sh tests/run_jvm_checks.sh linux/tandem linux/start-tandem.sh linux/python.sh
+bash syntax exit code: 0
+
+$ tests/run_jvm_checks.sh (isolated JDK and Kotlin)
+PASS security: shared proof vectors and certificate pin mismatch (JVM Android API stubs)
+PASS TLS: local handshake accepts the correct pin and rejects a mismatch
+PASS queue: 96000 concurrent operations, synchronized accounting and 16 MiB boundary
+PASS DNS: 20 retries with uninterruptible lookup; one worker and numeric fallback
+JVM harness exit code: 0
+UTC end: 2026-12-09T06:20:11Z

@@ -48,16 +48,21 @@ the Android app's SecureChannel.kt.
 """
 
 import base64
+import contextlib
+import ctypes
+import fcntl
 import hashlib
 import hmac
 import ipaddress
 import json
 import os
 import secrets
+import select
 import shutil
 import socket
 import ssl
 import subprocess
+import tempfile
 import threading
 import time
 from collections import deque
@@ -147,29 +152,100 @@ def ensure_pairing_key(path=PAIRING_KEY_PATH) -> str:
     Keys from versions before 0.5 (base64, sent in clear text) are replaced: phones have
     to scan the new QR anyway, as they need the certificate fingerprint too.
     """
-    key = load_pairing_key(path)
-    if key:
+    with pairing_file_lock(path):
+        key = load_pairing_key(path)
+        if key:
+            return key
+        key = new_pairing_key()
+        _write_private(path, key + "\n")
         return key
-    key = new_pairing_key()
-    _write_private(path, key + "\n")
-    return key
+
+
+@contextlib.contextmanager
+def pairing_file_lock(path):
+    """Serialize reset and admission across the TUI and daemon processes.
+
+    Lock order: gatekeeper's in-process lock, then this file lock, then the
+    broadcaster lock. The reset process takes only the file lock.
+    """
+    os.makedirs(os.path.dirname(path), mode=0o700, exist_ok=True)
+    fd = os.open(path + ".lock", os.O_CREAT | os.O_RDWR, 0o600)
+    try:
+        fcntl.flock(fd, fcntl.LOCK_EX)
+        yield
+    finally:
+        fcntl.flock(fd, fcntl.LOCK_UN)
+        os.close(fd)
 
 
 def reset_pairing_key(path=PAIRING_KEY_PATH) -> str:
-    """Forget every paired phone: each must scan the new QR code."""
-    try:
-        os.remove(path)
-    except FileNotFoundError:
-        pass
-    return ensure_pairing_key(path)
+    """Forget every paired phone, replacing the key atomically."""
+    with pairing_file_lock(path):
+        key = new_pairing_key()
+        # os.replace avoids exposing an empty or partially written key.
+        fd, tmp = tempfile.mkstemp(prefix=".pairing-key-", dir=os.path.dirname(path))
+        try:
+            with os.fdopen(fd, "w") as f:
+                f.write(key + "\n")
+            os.replace(tmp, path)
+        finally:
+            if os.path.exists(tmp):
+                os.unlink(tmp)
+        return key
 
 
 def _write_private(path, text):
     os.makedirs(os.path.dirname(path), mode=0o700, exist_ok=True)
-    fd = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
-    with os.fdopen(fd, "w") as f:
-        f.write(text)
-    os.chmod(path, 0o600)     # O_CREAT's mode doesn't apply to an existing file
+    fd, tmp = tempfile.mkstemp(prefix=".pairing-key-", dir=os.path.dirname(path))
+    try:
+        with os.fdopen(fd, "w") as f:
+            f.write(text)
+        os.replace(tmp, path)
+    finally:
+        if os.path.exists(tmp):
+            os.unlink(tmp)
+
+
+def start_key_watcher(path, stop_event, on_change):
+    """Watch the containing directory (atomic replace changes the inode).
+
+    inotify is advisory: overflow, directory replacement and unavailable
+    inotify are handled by the daemon's independent periodic reconciliation.
+    """
+    libc = ctypes.CDLL(None, use_errno=True)
+    try:
+        init, add = libc.inotify_init1, libc.inotify_add_watch
+    except AttributeError:
+        return False
+    init.argtypes = [ctypes.c_int]
+    add.argtypes = [ctypes.c_int, ctypes.c_char_p, ctypes.c_uint32]
+    fd = init(os.O_NONBLOCK | os.O_CLOEXEC)
+    if fd < 0:
+        return False
+    # Watch directory changes including rename, removal and queue overflow.
+    mask = 0x00000fce | 0x00004000
+    if add(fd, os.fsencode(os.path.dirname(path)), mask) < 0:
+        os.close(fd)
+        return False
+
+    def watch():
+        try:
+            while not stop_event.is_set():
+                if not select.select([fd], [], [], 0.5)[0]:
+                    continue
+                try:
+                    os.read(fd, 65536)
+                except BlockingIOError:
+                    continue
+                try:
+                    on_change()
+                except Exception:
+                    # The control loop still reconciles periodically.
+                    pass
+        finally:
+            os.close(fd)
+    threading.Thread(target=watch, daemon=True, name="pairing-watch").start()
+    return True
 
 
 # --------------------------------------------------------------------------- #
@@ -419,9 +495,9 @@ class HandshakeSlots:
 class Gatekeeper:
     """Everything the accept loop needs to admit (or refuse) a connection.
 
-    The pairing key is re-read from its file for every handshake, so
-    "forget paired phones" in the TUI takes effect without a restart
-    (key_changed() lets the daemon also drop phones already connected).
+    Admission and key rotation share a cross-process lock. A handshake uses
+    a key/generation snapshot, then validates it when registering the client.
+    The control loop also detects rotations and closes existing clients.
     """
 
     def __init__(self, key_path, cert_path, cert_key_path):
@@ -431,6 +507,8 @@ class Gatekeeper:
         self.throttle = FailureThrottle()
         self.slots = HandshakeSlots()
         self._admitted_key = ensure_pairing_key(key_path)
+        self._generation = 0
+        self._admission_lock = threading.Lock()
 
     @classmethod
     def from_files(cls, key_path=PAIRING_KEY_PATH, tls_dir=TLS_DIR):
@@ -440,15 +518,52 @@ class Gatekeeper:
     def current_key(self):
         return load_pairing_key(self.key_path)
 
-    def key_changed(self) -> bool:
-        """True once after the key file changed (or vanished)."""
+    def _refresh_locked(self, broadcaster):
         key = self.current_key()
-        if key == self._admitted_key:
-            return False
-        self._admitted_key = key
-        return True
+        if key != self._admitted_key:
+            invalidate_input = getattr(broadcaster, "invalidate_input", None)
+            if invalidate_input:
+                invalidate_input()
+            self._admitted_key = key
+            self._generation += 1
+            broadcaster.close_all()
+            return True
+        return False
 
-    def handshake(self, raw_sock):
+    def snapshot(self, broadcaster):
+        """Capture a key/generation before authentication begins."""
+        with self._admission_lock, pairing_file_lock(self.key_path):
+            self._refresh_locked(broadcaster)
+            return self._admitted_key, self._generation
+
+    def revoke_changed(self, broadcaster):
+        with self._admission_lock, pairing_file_lock(self.key_path):
+            return self._refresh_locked(broadcaster)
+
+    def run_if_current(self, generation, operation):
+        """Serialize a protected operation with generation invalidation.
+
+        An operation already in progress completes before invalidation is
+        established; none can begin with an obsolete generation afterwards.
+        """
+        with self._admission_lock:
+            if self._admitted_key is None or generation != self._generation:
+                return False, None
+            return True, operation()
+
+    def admit_if_current(self, broadcaster, generation, sock, addr):
+        # Registration and revocation share the same lock; reset uses the
+        # cross-process lock, so it cannot slip between validation and add().
+        with self._admission_lock, pairing_file_lock(self.key_path):
+            self._refresh_locked(broadcaster)
+            if self._admitted_key is None or generation != self._generation:
+                sock.close()
+                return False
+            guard = lambda operation: self.run_if_current(generation, operation)
+            broadcaster.add(sock, addr, guard)
+            return True
+
+    def handshake(self, raw_sock, key):
         """TLS + mutual pairing proof on a freshly accepted socket.
 
         Returns (tls_socket, app_version) — blocking mode, ready for the
@@ -475,7 +590,7 @@ class Gatekeeper:
             raise AuthError(f"TLS handshake failed ({e.reason or e}); "
                             "old app version?")
         try:
-            return tls, self._prove(tls, deadline)
+            return tls, self._prove(tls, deadline, key)
         except Exception:
             try:
                 tls.close()
@@ -483,7 +598,7 @@ class Gatekeeper:
                 pass
             raise
 
-    def _prove(self, tls, deadline):
+    def _prove(self, tls, deadline, key):
         ftype, hello = read_json_frame(tls, deadline)
         try:
             version = int(hello.get("v", 0))
@@ -509,7 +624,6 @@ class Gatekeeper:
             offered = b64url_decode(auth.get("proof", ""))
         except ValueError:
             offered = b""
-        key = self.current_key()
         if not key:
             deny(tls, "the computer has no pairing code - restart tandem")
             raise AuthError("no pairing key on this computer")

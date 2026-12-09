@@ -1,0 +1,34 @@
+UTC: 2026-12-09T06:20:21Z
+$ uname -sr
+Linux 6.1.158+
+exit: 0
+java: unavailable
+gradle: unavailable
+sdkmanager: unavailable
+adb: unavailable
+apksigner: unavailable
+gnome-shell: unavailable
+Hyprland: unavailable
+/dev/uinput absent
+/dev/dri absent
+/run/user/1001/bus absent
+desktop=unset session=unset wayland=unset
+$ findmnt -T workspace
+/      ext4   rw,relatime,discard
+exit: 0
+$ findmnt -T /dev/shm
+/dev/shm tmpfs  rw,nosuid,nodev
+exit: 0
+$ gh repo view --json nameWithOwner,defaultBranchRef,viewerPermission
+{"defaultBranchRef":{"name":"main"},"nameWithOwner":"salman-cc/tandem","viewerPermission":"ADMIN"}
+exit: 0
+$ gh workflow list --all
+exit: 0
+$ gh run list --limit 20 --json databaseId,name,status,conclusion,headSha,headBranch,event,url
+[]
+exit: 0
+$ gh api repos/salman-cc/tandem/branches/main/protection --jq .required_status_checks
+{"message":"Resource not accessible by integration","documentation_url":"https://docs.github.com/rest/branches/branch-protection#get-branch-protection","status":"403"}gh: Resource not accessible by integration (HTTP 403)
+exit: 1
+$ git ls-remote --heads origin arena/efda0bbc-tandem
+exit: 0

@@ -35,7 +35,7 @@ data class ConnectTarget(
 
     /** Every address worth trying, the one that last worked first. */
     val candidateHosts: List<String>
-        get() = (listOf(lastGoodHost) + hosts).filter { it.isNotEmpty() }.distinct()
+        get() = (listOf(lastGoodHost) + hosts).filter { it.isNotEmpty() }.distinct().take(MAX_CANDIDATE_HOSTS)
 
     /** "192.168.42.129 · 10.0.0.5" for display. */
     val addressLine: String get() = hosts.joinToString("  ·  ")
@@ -74,6 +74,7 @@ data class ConnectTarget(
         /** The QR scheme before the rename to Tandem (always a version before 0.5). */
         private const val OLD_SCHEME = "asext"
         const val DEFAULT_PORT = 5000
+        const val MAX_CANDIDATE_HOSTS = 16
         private const val KEY_HOSTS = "target_hosts"
         private const val KEY_PORT = "target_port"
         private const val KEY_NAME = "target_name"
@@ -102,13 +103,13 @@ data class ConnectTarget(
 
         /** Parse a scanned QR / deep link. */
         fun parse(raw: String?): Parsed {
-            if (raw.isNullOrBlank()) return Parsed.Invalid
+            if (raw.isNullOrBlank() || raw.length > 8192) return Parsed.Invalid
             val uri = try { Uri.parse(raw.trim()) } catch (_: Exception) { return Parsed.Invalid }
             if (uri.scheme == OLD_SCHEME) return Parsed.Outdated
             if (uri.scheme != SCHEME) return Parsed.Invalid
             val hosts = uri.getQueryParameter("h")?.split(',')
                 ?.map { it.trim() }?.filter { isHost(it) }.orEmpty()
-            if (hosts.isEmpty()) return Parsed.Invalid
+            if (hosts.isEmpty() || hosts.size > MAX_CANDIDATE_HOSTS) return Parsed.Invalid
             val version = uri.getQueryParameter("v")?.toIntOrNull() ?: 1
             val key = SecureChannel.normalizeKey(uri.getQueryParameter("k").orEmpty())
             val fingerprint = uri.getQueryParameter("f").orEmpty()

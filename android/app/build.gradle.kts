@@ -3,6 +3,16 @@ plugins {
     id("org.jetbrains.kotlin.android")
 }
 
+// Keep credentials outside the repository. Legacy ASEXT_* names remain supported.
+fun secret(name: String): String? = System.getenv(name) ?: (project.findProperty(name) as String?)
+    ?: System.getenv(name.replaceFirst("TANDEM_", "ASEXT_"))
+    ?: (project.findProperty(name.replaceFirst("TANDEM_", "ASEXT_")) as String?)
+val releaseKeystore = secret("TANDEM_KEYSTORE")?.let { file(it) }?.takeIf { it.isFile }
+val debugRelease = providers.gradleProperty("tandem.allowDebugRelease").orNull == "true"
+val releaseFields = listOf("TANDEM_KEYSTORE", "TANDEM_KEYSTORE_PASSWORD", "TANDEM_KEY_ALIAS")
+val anyReleaseCredentials = releaseFields.any { !secret(it).isNullOrBlank() }
+val hasReleaseCredentials = releaseKeystore != null && releaseFields.all { !secret(it).isNullOrBlank() }
+
 android {
     namespace = "io.github.saharshbaiju.tandem"
     compileSdk = 36
@@ -15,23 +25,13 @@ android {
         versionName = "0.6.2"
     }
 
-    // Release signing. The keystore lives OUTSIDE the repo; point at it with
-    // env vars or ~/.gradle/gradle.properties (see docs/RELEASING.md):
-    //   TANDEM_KEYSTORE, TANDEM_KEYSTORE_PASSWORD, TANDEM_KEY_ALIAS, TANDEM_KEY_PASSWORD
-    // (the ASEXT_* names from before the rename to Tandem still work).
-    // Without them, release builds fall back to the debug key (local testing only).
-    fun lookup(name: String): String? =
-        System.getenv(name) ?: (project.findProperty(name) as String?)
-    fun secret(name: String): String? =
-        lookup(name) ?: lookup(name.replaceFirst("TANDEM_", "ASEXT_"))
-    val releaseKeystore = secret("TANDEM_KEYSTORE")?.let { file(it) }?.takeIf { it.exists() }
 
     signingConfigs {
-        if (releaseKeystore != null) {
+        if (hasReleaseCredentials) {
             create("release") {
                 storeFile = releaseKeystore
                 storePassword = secret("TANDEM_KEYSTORE_PASSWORD")
-                keyAlias = secret("TANDEM_KEY_ALIAS") ?: "amvd"
+                keyAlias = secret("TANDEM_KEY_ALIAS")
                 keyPassword = secret("TANDEM_KEY_PASSWORD") ?: secret("TANDEM_KEYSTORE_PASSWORD")
             }
         }
@@ -47,8 +47,11 @@ android {
         }
         release {
             isMinifyEnabled = false
-            signingConfig = if (releaseKeystore != null) signingConfigs.getByName("release")
-                            else signingConfigs.getByName("debug")
+            signingConfig = when {
+                hasReleaseCredentials -> signingConfigs.getByName("release")
+                debugRelease -> signingConfigs.getByName("debug")
+                else -> null
+            }
         }
     }
 
@@ -65,6 +68,7 @@ android {
 }
 
 dependencies {
+    testImplementation("junit:junit:4.13.2")
     implementation("androidx.core:core-ktx:1.13.1")
     implementation("androidx.appcompat:appcompat:1.7.0")
     implementation("androidx.activity:activity-ktx:1.9.3")
@@ -73,4 +77,16 @@ dependencies {
     // Google code scanner: Play-services hosted QR scanner UI, no camera
     // permission needed in this app.
     implementation("com.google.android.gms:play-services-code-scanner:16.1.0")
+}
+
+// Fail before producing an unsigned or accidentally debug-signed release.
+val validateReleaseSigning by tasks.registering {
+    doLast {
+        if (!hasReleaseCredentials && (!debugRelease || anyReleaseCredentials)) {
+            throw GradleException("Release signing requires TANDEM_KEYSTORE, TANDEM_KEYSTORE_PASSWORD and TANDEM_KEY_ALIAS. For local testing only, pass -Ptandem.allowDebugRelease=true.")
+        }
+    }
+}
+tasks.matching { it.name == "assembleRelease" || it.name == "bundleRelease" || it.name == "packageRelease" }.configureEach {
+    dependsOn(validateReleaseSigning)
 }

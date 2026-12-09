@@ -187,7 +187,7 @@ object SecureChannel {
         }
     }
 
-    private fun proof(role: String, key: String, fingerprint: ByteArray,
+    internal fun proof(role: String, key: String, fingerprint: ByteArray,
                       clientNonce: ByteArray, serverNonce: ByteArray): ByteArray {
         val mac = Mac.getInstance("HmacSHA256")
         mac.init(SecretKeySpec(key.toByteArray(Charsets.UTF_8), "HmacSHA256"))
@@ -206,7 +206,7 @@ object SecureChannel {
      * Without a fingerprint (address typed by hand) it accepts the certificate
      * and leaves the decision to the pairing proof, which is bound to it.
      */
-    private class PinningTrustManager(private val pinned: ByteArray?) : X509TrustManager {
+    internal class PinningTrustManager(private val pinned: ByteArray?) : X509TrustManager {
         override fun checkServerTrusted(chain: Array<X509Certificate>, authType: String) {
             val leaf = chain.firstOrNull() ?: throw CertificateException("no certificate")
             if (pinned != null && !MessageDigest.isEqual(sha256(leaf.encoded), pinned)) {
